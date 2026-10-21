@@ -42,14 +42,14 @@ yarn build    # compile TypeScript to dist/
 yarn start    # node dist/server.js
 ```
 
-Requires a reachable MongoDB instance with the `roadmap_service` database and a Redis instance.
+Requires a reachable MongoDB instance with the `roadmap-db` database and a Redis instance.
 
 ## Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `HOCUSPOCUS_PORT` | `1234` | WebSocket server port |
-| `MONGODB_URL` | `mongodb://roadmap_user:change-me-mongo-password@localhost:27017?authSource=roadmap_service` | MongoDB connection URI |
+| `MONGODB_URL` | `mongodb://localhost:27017/roadmap-db?directConnection=true` | MongoDB connection URI; its database is used for document reads |
 | `REDIS_HOST` | `localhost` | Redis host |
 | `REDIS_PORT` | `6382` | Redis port |
 | `REDIS_STREAM_KEY` | `roadmap-document-updates` | Redis Stream key for publishing document snapshots |
