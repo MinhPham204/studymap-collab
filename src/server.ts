@@ -12,7 +12,7 @@ const REDIS_STREAM_KEY =
   process.env.REDIS_STREAM_KEY || "roadmap-document-updates";
 const MONGODB_URL =
   process.env.MONGODB_URL ||
-  "mongodb://roadmap_user:change-me-mongo-password@vps.example.com:27017?authSource=roadmap_service";
+  "mongodb://localhost:27017/roadmap-db?directConnection=true";
 const HOCUSPOCUS_PORT = parseInt(process.env.HOCUSPOCUS_PORT || "1234", 10);
 
 async function start() {
@@ -25,7 +25,7 @@ async function start() {
     console.error("Mongo connect error:", e);
     process.exit(1);
   }
-  const db = mongo.db("roadmap_service");
+  const db = mongo.db();
 
   // --- Redis connection ---
   const redis = new Redis({
