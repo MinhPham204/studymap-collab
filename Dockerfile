@@ -21,10 +21,12 @@ RUN yarn install --frozen-lockfile --production
 
 COPY --from=builder /app/dist ./dist
 
-ENV MONGODB_URL=mongodb://localhost:27017/roadmap-db?directConnection=true
 ENV REDIS_HOST=localhost
 ENV REDIS_PORT=6382
 ENV HOCUSPOCUS_PORT=1234
+ENV ROADMAP_SERVICE_URL=http://roadmap-service:8083/road-map
+ENV HOCUSPOCUS_DEBOUNCE_MS=2000
+ENV HOCUSPOCUS_MAX_DEBOUNCE_MS=10000
 
 EXPOSE 1234
 
