@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { Server } from "@hocuspocus/server";
-import { MongoClient, ObjectId } from "mongodb";
 import Redis from "ioredis";
+import * as Y from "yjs";
 
 type RoomEntry = { connection: any; name: string };
 const rooms = new Map<string, Map<string, RoomEntry>>();
@@ -10,23 +10,13 @@ const REDIS_HOST = process.env.REDIS_HOST || "localhost";
 const REDIS_PORT = parseInt(process.env.REDIS_PORT || "6382", 10);
 const REDIS_STREAM_KEY =
   process.env.REDIS_STREAM_KEY || "roadmap-document-updates";
-const MONGODB_URL =
-  process.env.MONGODB_URL ||
-  "mongodb://localhost:27017/roadmap-db?directConnection=true";
+const ROADMAP_SERVICE_URL =
+  process.env.ROADMAP_SERVICE_URL || "http://localhost:8083/road-map";
 const HOCUSPOCUS_PORT = parseInt(process.env.HOCUSPOCUS_PORT || "1234", 10);
+const HOCUSPOCUS_DEBOUNCE_MS = parseInt(process.env.HOCUSPOCUS_DEBOUNCE_MS || "2000", 10);
+const HOCUSPOCUS_MAX_DEBOUNCE_MS = parseInt(process.env.HOCUSPOCUS_MAX_DEBOUNCE_MS || "10000", 10);
 
 async function start() {
-  // --- MongoDB connection ---
-  const mongo = new MongoClient(MONGODB_URL);
-  try {
-    await mongo.connect();
-    console.log("Mongo connected OK");
-  } catch (e) {
-    console.error("Mongo connect error:", e);
-    process.exit(1);
-  }
-  const db = mongo.db();
-
   // --- Redis connection ---
   const redis = new Redis({
     host: REDIS_HOST,
@@ -49,7 +39,38 @@ async function start() {
     console.error("Redis connection error:", err.message);
   });
 
+  const acknowledgementSubscriber = redis.duplicate();
+  const checkpointRequestSubscriber = redis.duplicate();
+
   const server = new Server({
+    debounce: HOCUSPOCUS_DEBOUNCE_MS,
+    maxDebounce: HOCUSPOCUS_MAX_DEBOUNCE_MS,
+    async onAuthenticate({ documentName, token }) {
+      if (!token) throw new Error("authentication-required");
+
+      const response = await fetch(
+        `${ROADMAP_SERVICE_URL}/api/roadmap/${encodeURIComponent(documentName)}/draft`,
+        { headers: { Authorization: `Bearer ${token}` } },
+      );
+      if (!response.ok) {
+        throw new Error(response.status === 403 ? "roadmap-edit-forbidden" : "draft-load-failed");
+      }
+
+      const envelope = await response.json() as { result?: any };
+      const draft = envelope.result;
+      if (!draft || draft.roadmapId !== documentName) {
+        throw new Error("invalid-draft-response");
+      }
+
+      // Restore Redis sequence after a Redis restart without lowering an existing counter.
+      await redis.set(
+        `roadmap-draft-sequence:${documentName}`,
+        String(draft.checkpointSequence ?? 0),
+        "NX",
+      );
+      return { draft };
+    },
+
     async onConnect({ documentName }) {
       if (!rooms.has(documentName)) {
         rooms.set(documentName, new Map());
@@ -107,84 +128,11 @@ async function start() {
       }
     },
 
-    async onLoadDocument({ documentName, document }) {
-      console.log(`[onLoadDocument] Loading document: "${documentName}"`);
-
-      // Diagnostic: check what _id type is actually stored in MongoDB
-      const sampleDoc = await db
-        .collection("RoadMap")
-        .findOne({ _id: documentName as any });
-      const sampleDocObj = await db
-        .collection("RoadMap")
-        .findOne({ _id: new ObjectId(documentName) as any });
-      console.log(
-        `[onLoadDocument] findOne(string): ${!!sampleDoc}, findOne(ObjectId): ${!!sampleDocObj}`,
-      );
-
-      // Try string first (Spring @MongoId String), fall back to ObjectId
-      const matchId: any = sampleDoc
-        ? documentName
-        : new ObjectId(documentName);
-
-      const result = await db
-        .collection("RoadMap")
-        .aggregate([
-          {
-            $match: {
-              _id: matchId as any,
-            },
-          },
-          {
-            $lookup: {
-              from: "RoadMapCategory",
-              let: { categoryId: "$category.$id" },
-              pipeline: [
-                {
-                  $match: {
-                    $expr: { $eq: ["$_id", "$$categoryId"] },
-                  },
-                },
-                {
-                  $project: {
-                    _id: 0,
-                    id: "$_id",
-                    name: 1,
-                    description: 1,
-                  },
-                },
-              ],
-              as: "category",
-            },
-          },
-          {
-            $unwind: {
-              path: "$category",
-              preserveNullAndEmptyArrays: true,
-            },
-          },
-          {
-            $project: {
-              created_date: 0,
-              updated_date: 0,
-              is_deleted: 0,
-              _class: 0,
-            },
-          },
-        ])
-        .toArray();
-
-      const roadmap = result[0];
-
-      console.log(
-        `[onLoadDocument] Query result count: ${result.length}, roadmap found: ${!!roadmap}`,
-      );
-      if (roadmap) {
-        console.log(
-          `[onLoadDocument] Roadmap name: "${roadmap.name}", nodes: ${roadmap.nodes?.length}, edges: ${roadmap.edges?.length}`,
-        );
+    async onLoadDocument({ documentName, document, context }) {
+      const roadmap = context?.draft;
+      if (!roadmap || roadmap.roadmapId !== documentName) {
+        throw new Error("draft-not-loaded");
       }
-
-      if (!roadmap) return;
 
       const nodesMap = document.getMap("nodes");
       const edgesMap = document.getMap("edges");
@@ -196,14 +144,9 @@ async function start() {
 
       document.transact(() => {
         metaMap.set("name", roadmap.name);
-
-        // console.log("roadmap.nodes:", roadmap.nodes);
         (roadmap.nodes ?? []).forEach((node: any) => {
           nodesMap.set(node.nodeId, node);
         });
-
-        // console.log("roadmap.edges:", roadmap.edges);
-
         (roadmap.edges ?? []).forEach((edge: any) => {
           edgesMap.set(edge.edgeId, edge);
         });
@@ -222,11 +165,12 @@ async function start() {
             : null,
         });
       });
-      console.log("Loaded roadmap into document:", document.toJSON());
+      console.log(`Loaded Draft ${roadmap.checkpointId ?? "initial"} for ${documentName}`);
     },
 
-    async onStoreDocument({ documentName, document }) {
+    async onStoreDocument({ documentName, document, context }) {
       const roadmapId = documentName;
+      const publishRequestId = context?.publishRequestId as string | undefined;
 
       try {
         const nodesMap = document.getMap("nodes");
@@ -246,14 +190,30 @@ async function start() {
 
         const roadmapInfo = roadmapInfoMap.get("roadmapInfo") || {};
 
-        // Publish full snapshot to Redis Stream
+        const checkpointSequence = await redis.incr(
+          `roadmap-draft-sequence:${roadmapId}`,
+        );
+        const checkpointId = `${roadmapId}:${checkpointSequence}`;
+        const stateVector = Buffer.from(
+          Y.encodeStateVector(document),
+        ).toString("base64");
+
+        // Publish a versioned full snapshot to the Draft stream.
         await redis.xadd(
           REDIS_STREAM_KEY,
           "*",
           "eventType",
-          "DOCUMENT_UPDATED",
+          "DRAFT_CHECKPOINT",
           "roadmapId",
           roadmapId,
+          "checkpointId",
+          checkpointId,
+          "checkpointSequence",
+          checkpointSequence.toString(),
+          "stateVector",
+          stateVector,
+          "publishRequestId",
+          publishRequestId ?? "",
           "nodes",
           JSON.stringify(nodes),
           "edges",
@@ -265,17 +225,91 @@ async function start() {
         );
 
         console.log(
-          `📤 Published DOCUMENT_UPDATED to Redis Stream for roadmap: ${roadmapId} (${nodes.length} nodes, ${edges.length} edges)`,
+          `📤 Published DRAFT_CHECKPOINT ${checkpointId} for roadmap: ${roadmapId} (${nodes.length} nodes, ${edges.length} edges)`,
         );
+        if (publishRequestId) {
+          await redis.set(
+            `roadmap:checkpoint-request-status:${roadmapId}:${publishRequestId}`,
+            JSON.stringify({ status: "ENQUEUED", checkpointId, checkpointSequence }),
+            "EX",
+            60,
+          );
+        }
       } catch (err: any) {
         console.error(
           `❌ Failed to publish to Redis Stream for roadmap ${roadmapId}:`,
           err.message,
         );
-        // Don't throw — Y.Doc remains the source of truth.
-        // Next onStoreDocument will retry with the latest state.
+        document.broadcastStateless(JSON.stringify({ type: "checkpoint_failed" }));
+        if (publishRequestId) {
+          await redis.set(
+            `roadmap:checkpoint-request-status:${roadmapId}:${publishRequestId}`,
+            JSON.stringify({ status: "FAILED" }),
+            "EX",
+            60,
+          ).catch(() => undefined);
+        }
+        // Do not report persistence success. Hocuspocus will retry the latest state
+        // on a subsequent document update or an explicit checkpoint request.
+        throw err;
       }
     },
+  });
+
+  await acknowledgementSubscriber.subscribe("roadmap-draft-checkpoint-acks");
+  acknowledgementSubscriber.on("message", (channel, payload) => {
+    if (channel !== "roadmap-draft-checkpoint-acks") return;
+    try {
+      const acknowledgement = JSON.parse(payload);
+      const document = server.hocuspocus.documents.get(acknowledgement.roadmapId);
+      document?.broadcastStateless(JSON.stringify({
+        type: "checkpoint_saved",
+        checkpointId: acknowledgement.checkpointId,
+        checkpointSequence: acknowledgement.checkpointSequence,
+        stateVector: acknowledgement.stateVector,
+      }));
+    } catch (error) {
+      console.error("Failed to broadcast Draft checkpoint acknowledgement:", error);
+    }
+  });
+
+  await checkpointRequestSubscriber.subscribe("roadmap-draft-checkpoint-requests");
+  checkpointRequestSubscriber.on("message", async (channel, payload) => {
+    if (channel !== "roadmap-draft-checkpoint-requests") return;
+    let request: { roadmapId?: string; publishRequestId?: string };
+    try {
+      request = JSON.parse(payload);
+    } catch {
+      console.error("Ignoring malformed checkpoint request");
+      return;
+    }
+    const { roadmapId, publishRequestId } = request;
+    if (!roadmapId || !publishRequestId) return;
+    const document = server.hocuspocus.documents.get(roadmapId);
+    // Pub/Sub reaches every Hocuspocus replica. A replica without this document
+    // must stay silent; another replica may own it and will capture the checkpoint.
+    if (!document) return;
+
+    try {
+      await server.hocuspocus.storeDocumentHooks(document, {
+        instance: server.hocuspocus,
+        clientsCount: document.getConnectionsCount(),
+        context: { publishRequestId },
+        document,
+        documentName: roadmapId,
+        requestHeaders: {},
+        requestParameters: new URLSearchParams(),
+        socketId: "publish-checkpoint",
+      }, true);
+    } catch (error) {
+      console.error(`Could not capture checkpoint for ${roadmapId}:`, error);
+      await redis.set(
+        `roadmap:checkpoint-request-status:${roadmapId}:${publishRequestId}`,
+        JSON.stringify({ status: "FAILED" }),
+        "EX",
+        60,
+      );
+    }
   });
 
   server.listen(HOCUSPOCUS_PORT);
