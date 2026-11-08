@@ -54,8 +54,12 @@ Requires the roadmap-service REST API and Redis. MongoDB access belongs to roadm
 | `REDIS_PORT` | `6382` | Redis port |
 | `REDIS_STREAM_KEY` | `roadmap-document-updates` | Redis Stream key for publishing document snapshots |
 | `ROADMAP_SERVICE_URL` | `http://localhost:8083/road-map` | Roadmap-service base URL used to load Draft via authenticated REST |
+| `PROFILE_SERVICE_URL` | `http://localhost:8082/profile` | Profile base URL used for authoritative account-status checks |
+| `INTERNAL_API_KEY` | empty (status checks fail closed) | Shared service-to-service key for Profile status lookup; never expose to a client |
 | `HOCUSPOCUS_DEBOUNCE_MS` | `2000` | Coalesce delay before a Draft checkpoint is emitted |
 | `HOCUSPOCUS_MAX_DEBOUNCE_MS` | `10000` | Maximum coalesce delay during continuous editing |
+
+Before establishing a collaboration session, Hocuspocus checks the authenticated JWT subject's Profile status. When it receives `user-account-disabled` through Redis Pub/Sub, it closes that user's connected sockets and rejects any subsequent document update or reconnect. Configure the same high-entropy key as Profile's `SECURITY_INTERNAL_API_KEY` and Gateway's `INTERNAL_API_KEY`.
 
 ### Draft save and Publish contract
 
