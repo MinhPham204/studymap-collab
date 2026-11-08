@@ -2,9 +2,10 @@ import "dotenv/config";
 import { Server } from "@hocuspocus/server";
 import Redis from "ioredis";
 import * as Y from "yjs";
+import { closeDisabledUserConnections, isAccountDisabled, reconcileAccountAccess, tokenSubject, type AccountRoomEntry, type AccountRooms } from "./accountAccess";
 
-type RoomEntry = { connection: any; name: string };
-const rooms = new Map<string, Map<string, RoomEntry>>();
+const rooms: AccountRooms = new Map();
+const disabledUsers = new Set<string>();
 
 const REDIS_HOST = process.env.REDIS_HOST || "localhost";
 const REDIS_PORT = parseInt(process.env.REDIS_PORT || "6382", 10);
@@ -12,9 +13,22 @@ const REDIS_STREAM_KEY =
   process.env.REDIS_STREAM_KEY || "roadmap-document-updates";
 const ROADMAP_SERVICE_URL =
   process.env.ROADMAP_SERVICE_URL || "http://localhost:8083/road-map";
+const PROFILE_SERVICE_URL = process.env.PROFILE_SERVICE_URL || "http://localhost:8082/profile";
+const INTERNAL_API_KEY = process.env.INTERNAL_API_KEY || "";
 const HOCUSPOCUS_PORT = parseInt(process.env.HOCUSPOCUS_PORT || "1234", 10);
 const HOCUSPOCUS_DEBOUNCE_MS = parseInt(process.env.HOCUSPOCUS_DEBOUNCE_MS || "2000", 10);
 const HOCUSPOCUS_MAX_DEBOUNCE_MS = parseInt(process.env.HOCUSPOCUS_MAX_DEBOUNCE_MS || "10000", 10);
+
+async function isProfileAccountActive(userId: string): Promise<boolean> {
+  if (!INTERNAL_API_KEY) return false;
+  const response = await fetch(
+    `${PROFILE_SERVICE_URL}/internal/users/${encodeURIComponent(userId)}/status`,
+    { headers: { "X-Internal-Api-Key": INTERNAL_API_KEY }, signal: AbortSignal.timeout(1500) },
+  );
+  if (!response.ok) return false;
+  const envelope = await response.json() as { result?: string };
+  return envelope.result === "ACTIVE";
+}
 
 async function start() {
   // --- Redis connection ---
@@ -41,12 +55,27 @@ async function start() {
 
   const acknowledgementSubscriber = redis.duplicate();
   const checkpointRequestSubscriber = redis.duplicate();
+  const accountDisabledSubscriber = redis.duplicate();
+
+  await accountDisabledSubscriber.subscribe("user-account-disabled");
+  accountDisabledSubscriber.on("message", (channel, userId) => {
+    if (channel !== "user-account-disabled" || !userId) return;
+    disabledUsers.add(userId);
+    closeDisabledUserConnections(rooms, userId);
+  });
+  accountDisabledSubscriber.on("ready", () => {
+    void reconcileAccountAccess(rooms, disabledUsers, isProfileAccountActive)
+      .catch(error => console.error("Could not reconcile account access after Redis reconnect:", error));
+  });
 
   const server = new Server({
     debounce: HOCUSPOCUS_DEBOUNCE_MS,
     maxDebounce: HOCUSPOCUS_MAX_DEBOUNCE_MS,
     async onAuthenticate({ documentName, token }) {
       if (!token) throw new Error("authentication-required");
+
+      const subject = tokenSubject(token);
+      if (!subject || isAccountDisabled(subject, disabledUsers)) throw new Error("account-disabled");
 
       const response = await fetch(
         `${ROADMAP_SERVICE_URL}/api/roadmap/${encodeURIComponent(documentName)}/draft`,
@@ -62,19 +91,55 @@ async function start() {
         throw new Error("invalid-draft-response");
       }
 
+      let accountIsActive = false;
+      try {
+        accountIsActive = await isProfileAccountActive(subject);
+      } catch {
+        throw new Error("account-status-unavailable");
+      }
+      if (!accountIsActive) throw new Error("account-disabled");
+
       // Restore Redis sequence after a Redis restart without lowering an existing counter.
       await redis.set(
         `roadmap-draft-sequence:${documentName}`,
         String(draft.checkpointSequence ?? 0),
         "NX",
       );
-      return { draft };
+      return { draft, userId: subject };
+    },
+
+    async beforeHandleMessage({ context }) {
+      if (isAccountDisabled(context?.userId, disabledUsers)) {
+        throw new Error("account-disabled");
+      }
+      if (accountDisabledSubscriber.status !== "ready" && context?.userId) {
+        let active = false;
+        try {
+          active = await isProfileAccountActive(context.userId);
+        } catch {
+          active = false;
+        }
+        if (!active) {
+          disabledUsers.add(context.userId);
+          throw new Error("account-disabled");
+        }
+      }
     },
 
     async onConnect({ documentName }) {
       if (!rooms.has(documentName)) {
         rooms.set(documentName, new Map());
       }
+    },
+
+    async connected({ documentName, connection, context }) {
+      const room = rooms.get(documentName) ?? new Map<string, AccountRoomEntry>();
+      room.set(connection.socketId, {
+        connection,
+        name: "",
+        userId: context?.userId ?? "",
+      });
+      rooms.set(documentName, room);
     },
 
     async onDisconnect({ documentName, socketId }) {
@@ -104,7 +169,7 @@ async function start() {
       const myId = (connection as any).socketId as string;
 
       if (msg.type === "join") {
-        room.set(myId, { connection, name: msg.name });
+        room.set(myId, { connection, name: msg.name, userId: connection.context?.userId ?? "" });
         connection.sendStateless(JSON.stringify({ type: "connected", id: myId }));
         const users = Array.from(room.entries()).map(([id, u]) => ({ id, name: u.name }));
         const usersMsg = JSON.stringify({ type: "room_users", users });
