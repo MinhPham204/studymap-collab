@@ -46,3 +46,9 @@ CLAUDE.local.md
 AGENTS.md
 GEMINI.md
 skills-lock.json
+
+# Local environment files (examples are tracked)
+.env
+.env.*
+!.env.example
+dist/
