@@ -1,71 +1,85 @@
-# hocuspocus-server
+# studymap-collab
 
-WebSocket server providing real-time collaborative editing of roadmap documents for MeMap.
+Real-time collaboration server of [StudyMap](https://github.com/MinhPham204/studymap-platform), a learning platform built around visual roadmaps. It lets several teachers edit the same roadmap draft at once and makes sure their changes are saved.
 
-## Overview
+**Stack:** Node.js 20 · TypeScript 5 · Hocuspocus 3 · Y.js · Redis (ioredis)
 
-A Node.js/TypeScript server built on `@hocuspocus/server` that enables multiple users to collaboratively edit a roadmap simultaneously using Yjs CRDT. On document authentication it loads the authorized Draft through roadmap-service REST. Coalesced snapshots are published to the Redis Stream (`roadmap-document-updates`); roadmap-service writes them to the separate Draft collection and sends an application acknowledgement only after MongoDB confirms the write. This server also acts as a WebRTC signalling relay.
+## Features
 
-## Tech Stack
+- **Conflict-free editing.** The roadmap is a Y.js document with shared maps for nodes, edges and metadata, so simultaneous edits merge automatically.
+- **Access checked on connect.** The server loads the draft from the [roadmap service](https://github.com/MinhPham204/studymap-roadmap) with the user's own token. If the user may not edit it, the connection is refused.
+- **Honest save status.** Editors see "saved" only after the roadmap service confirms that the draft is stored in MongoDB.
+- **Publish while editing.** Publishing requests an immediate snapshot, and others can keep working.
+- **Disabled accounts are cut off.** Their open connections close, and reconnecting is refused.
+- **Presence and WebRTC signalling** for calls between people in the same roadmap.
 
-| Technology | Version | Purpose |
-|---|---|---|
-| Node.js | 18+ | Runtime |
-| TypeScript | 5.x | Language |
-| @hocuspocus/server | 3.x | WebSocket server with Y.Doc lifecycle hooks |
-| Yjs | 13.x | CRDT document model (shared maps for nodes, edges, meta) |
-| Roadmap REST API | - | Authenticate/load the authorized Draft using the caller's bearer token |
-| Redis (ioredis) | - | Publish `DRAFT_CHECKPOINT` events and receive durable checkpoint acknowledgements/Publish requests |
+## How a change is saved
 
-## Port & Routes
-
-- WebSocket: `:1234` (single endpoint — document name = roadmap ID)
-
-Clients connect with `new HocuspocusProvider({ url: 'ws://localhost:1234', name: '<roadmapId>' })`.
-
-## Key Features
-
-- **Document load**: authentication calls `GET /api/roadmap/{roadmapId}/draft` through roadmap-service; `onLoadDocument` hydrates Y.Maps from that Draft.
-- **Document persistence**: Hocuspocus coalesces changes (defaults: 2 seconds debounce, 10 seconds max debounce) and publishes a full `DRAFT_CHECKPOINT` with monotonically increasing sequence. `checkpoint_saved` is broadcast only after roadmap-service has written the Draft to MongoDB.
-- **Publish checkpoint**: roadmap-service requests an immediate snapshot with a `publishRequestId`; Hocuspocus captures it while editing can continue. Publish uses the immutable staged payload for that checkpoint.
-- **String vs ObjectId ID handling**: Automatically detects whether the roadmap `_id` is stored as a plain string or BSON `ObjectId` and queries accordingly.
-- **Room management**: Tracks connected clients per document in an in-memory `rooms` Map.
-- **WebRTC signalling**: `onStateless` handles `join`, `offer`, `answer`, `candidate`, and `user_exit` messages, relaying SDP and ICE candidates between peers for video/audio presence features.
-- **Presence broadcast**: On join, all current room members receive a `room_users` list; on disconnect, remaining members receive a `user_exit` notification.
-- **Redis retry**: ioredis configured with exponential back-off reconnect strategy (max 5 s delay).
-
-## Running Locally
-
-```bash
-cd hocuspocus-server
-yarn dev      # nodemon + ts-node (watch mode)
-yarn build    # compile TypeScript to dist/
-yarn start    # node dist/server.js
+```mermaid
+sequenceDiagram
+    participant E as Editors
+    participant C as studymap-collab
+    participant Q as Redis Stream
+    participant R as studymap-roadmap
+    E->>C: Y.js updates
+    C->>C: wait 2 s for a pause, 10 s at most
+    C->>Q: DRAFT_CHECKPOINT
+    Q->>R: consume
+    R->>R: write the draft to MongoDB
+    R-->>C: confirmed (Redis Pub/Sub)
+    C-->>E: checkpoint_saved
 ```
 
-Requires the roadmap-service REST API and Redis. MongoDB access belongs to roadmap-service; Hocuspocus does not connect to MongoDB.
+Each checkpoint has an increasing sequence number, so an older snapshot cannot replace a newer one. This server has no database of its own.
 
-## Environment Variables
+## Connect
 
-| Variable | Default | Description |
-|---|---|---|
-| `HOCUSPOCUS_PORT` | `1234` | WebSocket server port |
-| `REDIS_HOST` | `localhost` | Redis host |
-| `REDIS_PORT` | `6382` | Redis port |
-| `REDIS_STREAM_KEY` | `roadmap-document-updates` | Redis Stream key for publishing document snapshots |
-| `ROADMAP_SERVICE_URL` | `http://localhost:8083/road-map` | Roadmap-service base URL used to load Draft via authenticated REST |
-| `PROFILE_SERVICE_URL` | `http://localhost:8082/profile` | Profile base URL used for authoritative account-status checks |
-| `INTERNAL_API_KEY` | empty (status checks fail closed) | Shared service-to-service key for Profile status lookup; never expose to a client |
-| `HOCUSPOCUS_DEBOUNCE_MS` | `2000` | Coalesce delay before a Draft checkpoint is emitted |
-| `HOCUSPOCUS_MAX_DEBOUNCE_MS` | `10000` | Maximum coalesce delay during continuous editing |
+There is one WebSocket endpoint, and the document name is the roadmap ID:
 
-Before establishing a collaboration session, Hocuspocus checks the authenticated JWT subject's Profile status. When it receives `user-account-disabled` through Redis Pub/Sub, it closes that user's connected sockets and rejects any subsequent document update or reconnect. Configure the same high-entropy key as Profile's `SECURITY_INTERNAL_API_KEY` and Gateway's `INTERNAL_API_KEY`.
+```typescript
+new HocuspocusProvider({
+  url: "ws://localhost:1234",
+  name: roadmapId,
+  token: accessToken,
+  document: new Y.Doc(),
+});
+```
 
-### Draft save and Publish contract
+## Configuration
 
-1. The editor connects with its Keycloak bearer token. Hocuspocus uses it to read the Draft; it does not issue a REST whole-Draft write.
-2. Autosave emits a `DRAFT_CHECKPOINT` stream item. `roadmap-service` updates one mutable Draft and XACKs only after the Mongo write succeeds. Failed/pending items are reclaimed after `ROADMAP_STREAM_PENDING_MIN_IDLE_MS` (default 30000). An acknowledged item is deleted only when no other consumer group exists; with other groups, retain the stream item for them. Apply external Redis retention only after accounting for every consumer group's pending state. A checkpoint acknowledgement is then broadcast to the editor.
-3. The teacher explicitly confirms Publish. The editor calls `POST /api/roadmap/{roadmapId}/publish` with a unique `publishRequestId`. The service requests an immediate Hocuspocus checkpoint and creates an immutable version only from its durable staged snapshot.
-4. The response provides `roadmapVersionId` and `versionNumber`. Consumers should pin this identity on allocations; allocations already in progress retain their existing version. B/C consumer changes are outside this A-owned change.
+Copy `.env.example` to `.env`.
 
-If the checkpoint is not confirmed before the configured timeout, Publish fails and can be retried. Do not treat Redis enqueue or XACK alone as proof that Draft is durable.
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `HOCUSPOCUS_PORT` | `1234` | WebSocket port |
+| `ROADMAP_SERVICE_URL` | `http://localhost:8083/road-map` | Loads drafts |
+| `PROFILE_SERVICE_URL` | `http://localhost:8082/profile` | Checks that the account is active |
+| `INTERNAL_API_KEY` | empty | Key for that check. Must match the profile service; connections are refused without it |
+| `REDIS_HOST`, `REDIS_PORT` | `localhost`, `6382` | Redis |
+| `REDIS_STREAM_KEY` | `roadmap-document-updates` | Stream read by the roadmap service |
+| `HOCUSPOCUS_DEBOUNCE_MS` | `2000` | Wait after the last edit before saving |
+| `HOCUSPOCUS_MAX_DEBOUNCE_MS` | `10000` | Longest wait during continuous editing |
+
+## Run
+
+With the whole stack, follow the [platform setup guide](https://github.com/MinhPham204/studymap-platform#getting-started). To run only this server you need Node.js 20, Yarn 1, Redis, and the roadmap and profile services:
+
+```bash
+yarn install
+yarn dev      # watch mode
+```
+
+```bash
+yarn build    # compile to dist/
+yarn start    # run the compiled server
+yarn test     # build first: the tests use dist/
+```
+
+## Project structure
+
+```text
+src/
+├── server.ts          # Hocuspocus hooks, checkpoints, signalling
+└── accountAccess.ts   # Account status checks and disconnection
+test/                  # Account access and save coalescing
+```
